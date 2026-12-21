@@ -276,8 +276,7 @@ macro_rules! float_trait_impl {
 
                 // The significand to accumulate
                 let mut sig = if is_positive { 0.0 } else { -0.0 };
-                // Necessary to detect overflow
-                let mut prev_sig = sig;
+                let mut has_digit = false;
                 let mut cs = src.chars().enumerate();
                 // Exponent prefix and exponent index offset
                 let mut exp_info = None::<(char, usize)>;
@@ -286,6 +285,7 @@ macro_rules! float_trait_impl {
                 for (i, c) in cs.by_ref() {
                     match c.to_digit(radix) {
                         Some(digit) => {
+                            has_digit = true;
                             // shift significand one digit left
                             sig *= radix as $t;
 
@@ -295,22 +295,6 @@ macro_rules! float_trait_impl {
                             } else {
                                 sig -= (digit as isize) as $t;
                             }
-
-                            // Detect overflow by comparing to last value, except
-                            // if we've not seen any non-zero digits.
-                            if prev_sig != 0.0 {
-                                if is_positive && sig <= prev_sig
-                                    { return Ok(core::$t::INFINITY); }
-                                if !is_positive && sig >= prev_sig
-                                    { return Ok(core::$t::NEG_INFINITY); }
-
-                                // Detect overflow by reversing the shift-and-add process
-                                if is_positive && (prev_sig != (sig - digit as $t) / radix as $t)
-                                    { return Ok(core::$t::INFINITY); }
-                                if !is_positive && (prev_sig != (sig + digit as $t) / radix as $t)
-                                    { return Ok(core::$t::NEG_INFINITY); }
-                            }
-                            prev_sig = sig;
                         },
                         None => match c {
                             'e' | 'E' | 'p' | 'P' => {
@@ -334,6 +318,7 @@ macro_rules! float_trait_impl {
                     for (i, c) in cs.by_ref() {
                         match c.to_digit(radix) {
                             Some(digit) => {
+                                has_digit = true;
                                 // Decrease power one order of magnitude
                                 power /= radix as $t;
                                 // add/subtract current digit depending on sign
@@ -342,12 +327,6 @@ macro_rules! float_trait_impl {
                                 } else {
                                     sig - (digit as $t) * power
                                 };
-                                // Detect overflow by comparing to last value
-                                if is_positive && sig < prev_sig
-                                    { return Ok(core::$t::INFINITY); }
-                                if !is_positive && sig > prev_sig
-                                    { return Ok(core::$t::NEG_INFINITY); }
-                                prev_sig = sig;
                             },
                             None => match c {
                                 'e' | 'E' | 'p' | 'P' => {
@@ -362,40 +341,43 @@ macro_rules! float_trait_impl {
                     }
                 }
 
-                // Parse and calculate the exponent
-                let exp = match exp_info {
-                    Some((c, offset)) => {
-                        let base = match c {
-                            'E' | 'e' if radix == 10 => 10.0,
-                            'P' | 'p' if radix == 16 => 2.0,
-                            _ => return Err(PFE { kind: Invalid }),
-                        };
+                if !has_digit {
+                    return Err(PFE { kind: Invalid });
+                }
 
-                        // Parse the exponent as decimal integer
-                        let src = &src[offset..];
-                        let (is_positive, exp) = match slice_shift_char(src) {
-                            Some(('-', src)) => (false, src.parse::<usize>()),
-                            Some(('+', src)) => (true,  src.parse::<usize>()),
-                            Some((_, _))     => (true,  src.parse::<usize>()),
-                            None             => return Err(PFE { kind: Invalid }),
-                        };
+                // Decimal input was handled by the standard library above.
+                if let Some((c, offset)) = exp_info {
+                    if radix != 16 || (c != 'p' && c != 'P') {
+                        return Err(PFE { kind: Invalid });
+                    }
+                    let exponent = &src[offset..];
+                    let (base, digits) = match slice_shift_char(exponent) {
+                        Some(('-', rest)) => (0.5, rest),
+                        Some(('+', rest)) => (2.0, rest),
+                        _ => (2.0, exponent),
+                    };
+                    // Parsing a usize would accept a second leading plus.
+                    if digits.starts_with('+') {
+                        return Err(PFE { kind: Invalid });
+                    }
+                    let mut exp = digits.parse::<usize>().map_err(|_| PFE { kind: Invalid })?;
 
-                        #[cfg(feature = "std")]
-                        fn pow(base: $t, exp: usize) -> $t {
-                            Float::powi(base, exp as i32)
+                    // Scale in finite powers of two. The factor alone may overflow
+                    // or underflow even when the scaled significand is representable.
+                    let limit = ($t::MAX_EXP - 1) as usize;
+                    while exp > limit {
+                        if sig == 0.0 || !sig.is_finite() {
+                            return Ok(sig);
                         }
-                        // otherwise uses the generic `pow` from the root
-
-                        match (is_positive, exp) {
-                            (true,  Ok(exp)) => pow(base, exp),
-                            (false, Ok(exp)) => 1.0 / pow(base, exp),
-                            (_, Err(_))      => return Err(PFE { kind: Invalid }),
-                        }
-                    },
-                    None => 1.0, // no exponent
-                };
-
-                Ok(sig * exp)
+                        // Leave the largest step for last to avoid rounding twice
+                        // when the result is subnormal.
+                        let step = (exp - limit).min(limit);
+                        sig *= pow(base, step);
+                        exp -= step;
+                    }
+                    sig *= pow(base, exp);
+                }
+                Ok(sig)
             }
         }
     )*)
@@ -534,6 +516,71 @@ fn from_str_radix_multi_byte_fail() {
 
     // Even when parsing the exponent sign
     assert!(f32::from_str_radix("0.2E™1", 10).is_err());
+}
+
+#[test]
+fn from_str_radix_requires_digits() {
+    for s in [".", "-.", "p0", "-.p2"] {
+        assert!(f64::from_str_radix(s, 16).is_err());
+    }
+    assert!(f32::from_str_radix(".", 2).is_err());
+    assert_eq!(f64::from_str_radix(".8p1", 16).unwrap(), 1.0);
+    assert_eq!(f64::from_str_radix("1.", 8).unwrap(), 1.0);
+}
+
+#[test]
+fn from_str_radix_exponent_sign() {
+    for s in ["1p++2", "1p-+2", "1p+-2", "1p--2"] {
+        assert!(f32::from_str_radix(s, 16).is_err());
+    }
+    assert_eq!(f32::from_str_radix("1P+2", 16).unwrap(), 4.0);
+    assert_eq!(f32::from_str_radix("1p-2", 16).unwrap(), 0.25);
+}
+
+#[test]
+fn from_str_radix_rounding() {
+    // One past the last consecutive integer for each precision.
+    assert_eq!(f32::from_str_radix("1000001", 16).unwrap(), 16_777_216.0);
+    assert_eq!(
+        f64::from_str_radix("-20000000000001", 16).unwrap(),
+        -9_007_199_254_740_992.0
+    );
+}
+
+#[test]
+fn from_str_radix_overflow_suffix() {
+    let large = "100000000000000000000000000000000";
+    assert_eq!(f32::from_str_radix(large, 16).unwrap(), f32::INFINITY);
+    assert!(f32::from_str_radix("100000000000000000000000000000000x", 16).is_err());
+}
+
+#[test]
+fn from_str_radix_binary_scale() {
+    assert_eq!(
+        f32::from_str_radix("1p-149", 16).unwrap(),
+        f32::from_bits(1)
+    );
+    assert_eq!(
+        f64::from_str_radix("8p-1077", 16).unwrap(),
+        f64::from_bits(1)
+    );
+    // The scale factor overflows, but half of it is exactly 2^1023.
+    assert_eq!(
+        f64::from_str_radix(".8p1024", 16).unwrap(),
+        f64::from_bits(2046 << 52)
+    );
+    let zero = f32::from_str_radix("-0p128", 16).unwrap();
+    assert_eq!(zero.to_bits(), (-0.0_f32).to_bits());
+}
+
+#[test]
+#[cfg(not(target_pointer_width = "16"))]
+fn from_str_radix_large_exponent() {
+    assert_eq!(
+        f32::from_str_radix("1p2147483648", 16).unwrap(),
+        f32::INFINITY
+    );
+    assert_eq!(f64::from_str_radix("-1p-2147483648", 16).unwrap(), -0.0);
 }
 
 #[test]
