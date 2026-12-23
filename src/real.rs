@@ -135,8 +135,8 @@ pub trait Real: Num + Copy + NumCast + PartialOrd + Neg<Output = Self> {
     /// ```
     fn fract(self) -> Self;
 
-    /// Computes the absolute value of `self`. Returns `Float::nan()` if the
-    /// number is `Float::nan()`.
+    /// Computes the absolute value of `self`. If this type supports NaN, the
+    /// result for a NaN input is unspecified.
     ///
     /// ```
     /// use num_traits::real::Real;
@@ -159,7 +159,7 @@ pub trait Real: Num + Copy + NumCast + PartialOrd + Neg<Output = Self> {
     ///
     /// - `1.0` if the number is positive, `+0.0` or `Float::infinity()`
     /// - `-1.0` if the number is negative, `-0.0` or `Float::neg_infinity()`
-    /// - `Float::nan()` if the number is `Float::nan()`
+    /// - unspecified if the number is NaN (if supported by this type)
     ///
     /// ```
     /// use num_traits::real::Real;
@@ -270,7 +270,7 @@ pub trait Real: Num + Copy + NumCast + PartialOrd + Neg<Output = Self> {
 
     /// Take the square root of a number.
     ///
-    /// Returns NaN if `self` is a negative floating-point number.
+    /// The result is unspecified if `self` is negative.
     ///
     /// # Panics
     ///
